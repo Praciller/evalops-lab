@@ -265,6 +265,19 @@ class WorkspaceStore:
     def _workspace_state_path(self, workspace_id: str) -> Path:
         return self._workspace_path(workspace_id).with_name("workspace-state.json")
 
+    def _export_manifests_directory(self, workspace_id: str) -> Path:
+        base = (self._workspaces_path / workspace_id).resolve(strict=True)
+        if not base.is_relative_to(self._workspaces_path.resolve(strict=True)):
+            raise WorkspaceStorageError("unsafe export manifest directory")
+        exports = base / "exports"
+        manifests = exports / "manifests"
+        if exports.is_symlink() or manifests.is_symlink():
+            raise WorkspaceStorageError("unsafe export manifest directory")
+        # is_symlink() does not report Windows junctions, so also check containment.
+        if not manifests.resolve().is_relative_to(base):
+            raise WorkspaceStorageError("unsafe export manifest directory")
+        return manifests
+
     def save_export_manifest(
         self, workspace_id: str, export_id: str, payload: Mapping[str, object]
     ) -> None:
@@ -273,13 +286,7 @@ class WorkspaceStore:
         self.get_workspace(workspace_id)
         if not re.fullmatch(r"export-[0-9a-f]{32}", export_id):
             raise WorkspaceStorageError("invalid export manifest identifier")
-        base = (self._workspaces_path / workspace_id).resolve(strict=True)
-        if not base.is_relative_to(self._workspaces_path.resolve(strict=True)):
-            raise WorkspaceStorageError("unsafe export manifest directory")
-        exports = base / "exports"
-        manifests = exports / "manifests"
-        if exports.is_symlink() or manifests.is_symlink():
-            raise WorkspaceStorageError("unsafe export manifest directory")
+        manifests = self._export_manifests_directory(workspace_id)
         manifests.mkdir(parents=True, exist_ok=True)
         path = manifests / f"{export_id}.json"
         if path.is_symlink() or path.exists():
@@ -290,13 +297,7 @@ class WorkspaceStore:
         """Read only owner-scoped immutable completed-export history."""
 
         self.get_workspace(workspace_id)
-        root = (self._workspaces_path / workspace_id).resolve(strict=True)
-        if not root.is_relative_to(self._workspaces_path.resolve(strict=True)):
-            raise WorkspaceStorageError("unsafe export manifest directory")
-        exports = root / "exports"
-        manifests = exports / "manifests"
-        if exports.is_symlink() or manifests.is_symlink():
-            raise WorkspaceStorageError("unsafe export manifest directory")
+        manifests = self._export_manifests_directory(workspace_id)
         if not manifests.exists():
             return []
         if not manifests.is_dir():

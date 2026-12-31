@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -195,3 +196,32 @@ def test_rejects_symlinked_workspace_metadata(tmp_path: Path) -> None:
         pytest.skip(f"local OS cannot create file symlink: {error}")
     with pytest.raises(UnknownWorkspaceError):
         store.get_workspace(created.workspace_id)
+
+
+def _redirect_directory(link: Path, target: Path) -> None:
+    link.parent.mkdir(parents=True, exist_ok=True)
+    if sys.platform == "win32":
+        # Junctions need no privilege, and Path.is_symlink() does not report them.
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
+@pytest.mark.parametrize("redirected", ["exports", "exports/manifests"])
+def test_export_history_does_not_follow_redirected_directories(
+    tmp_path: Path, redirected: str
+) -> None:
+    store = WorkspaceStore(tmp_path / "private")
+    store.initialize()
+    workspace_id = store.create_workspace("export history").workspace_id
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    _redirect_directory(tmp_path / "private" / "workspaces" / workspace_id / redirected, outside)
+
+    with pytest.raises(WorkspaceStorageError, match="unsafe export manifest directory"):
+        store.save_export_manifest(workspace_id, "export-" + "0" * 32, {"example": True})
+    with pytest.raises(WorkspaceStorageError, match="unsafe export manifest directory"):
+        store.list_export_manifests(workspace_id)
+    assert list(outside.iterdir()) == []

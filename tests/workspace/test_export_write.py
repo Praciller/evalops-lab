@@ -377,3 +377,35 @@ def test_symlink_destination_rejected(ctx) -> None:
     with pytest.raises(ValueError, match="non-symlink"):
         service.confirm(ws, _request(preview.preview_id, link))
     assert list(dest.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "raw_path",
+    [
+        r"\\server\share",
+        "//server/share",
+        "\\/server/share",
+        "/\\server/share",
+        "/\\?/C:/output",
+    ],
+)
+def test_network_destination_rejected_before_any_filesystem_access(
+    monkeypatch: pytest.MonkeyPatch, raw_path: str
+) -> None:
+    accessed: list[str] = []
+
+    def blocked(path: Path, *args: object, **kwargs: object) -> None:
+        accessed.append(str(path))
+        raise OSError("filesystem access is not allowed here")
+
+    with monkeypatch.context() as patched:
+        for name in ("is_symlink", "resolve", "is_dir", "exists", "stat", "lstat"):
+            patched.setattr(Path, name, blocked)
+        try:
+            module._explicit_destination(raw_path)
+        except (OSError, ValueError) as error:
+            caught = error
+        else:
+            caught = None
+    assert accessed == []
+    assert isinstance(caught, ValueError)
