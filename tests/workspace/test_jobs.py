@@ -616,3 +616,31 @@ def test_worker_survives_failed_finalization_and_settles_job_later(
         assert "SECRET" not in caplog.text and "private/local" not in caplog.text
     finally:
         worker.stop()
+
+
+def test_failed_job_logs_only_job_id_and_exception_class(
+    job_store: tuple[WorkspaceStore, str, str, Path],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    store, ws, run_id, _ = job_store
+
+    def failing_executor(job: JobRecord, _: SingleWorkerQueue) -> None:
+        try:
+            raise KeyError(SECRET)
+        except KeyError as cause:
+            raise RuntimeError(SECRET) from cause
+
+    worker = SingleWorkerQueue(store, failing_executor)
+    job = JobRecord.queued(ws, run_id)
+    with caplog.at_level(logging.DEBUG):
+        worker.start()
+        try:
+            worker.enqueue(job)
+            wait_for_state(store, ws, job.job_id, JobState.FAILED)
+        finally:
+            worker.stop()
+    assert caplog.messages == [f"job {job.job_id} failed during execution: RuntimeError"]
+    assert caplog.records[0].levelno == logging.ERROR
+    # No traceback either: it would print the exception text and local paths.
+    assert caplog.records[0].exc_info is None
+    assert "SECRET" not in caplog.text and "private/local" not in caplog.text

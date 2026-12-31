@@ -195,8 +195,9 @@ class SingleWorkerQueue:
             return
         try:
             self._executor(latest, self)
-        except Exception:
-            # Never persist exception text, private file paths or traceback.
+        except Exception as error:
+            # Never persist or log exception text, private file paths or traceback.
+            _log_failure("job %s failed during execution: %s", job_id, error)
             self._finish_uncompleted(workspace_id, job_id, error=_WORKER_ERROR)
         else:
             self._finish_uncompleted(workspace_id, job_id)
