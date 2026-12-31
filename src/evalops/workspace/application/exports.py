@@ -59,7 +59,8 @@ def _explicit_destination(raw_path: str) -> Path:
     if raw_path != raw_path.strip() or not raw_path.strip():
         raise ValueError("an explicit destination directory is required")
     # Reject network and device paths before any filesystem metadata probe.
-    if raw_path.startswith(("\\\\", "//")):
+    # Windows also accepts mixed slashes, such as \/server/share.
+    if raw_path.replace("/", "\\").startswith("\\\\"):
         raise ValueError("destination must be a local directory")
     destination = Path(raw_path)
     if not destination.is_absolute() or destination.is_symlink():
