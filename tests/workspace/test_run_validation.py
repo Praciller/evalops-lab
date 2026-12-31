@@ -267,6 +267,50 @@ def test_symlinked_run_directory_does_not_escape_workspace(
     assert list(outside.iterdir()) == []
 
 
+@pytest.mark.parametrize("name", [".DS_Store", "Thumbs.db", "desktop.ini"])
+def test_run_listing_skips_known_desktop_metadata_files(
+    registered: tuple[WorkspaceStore, str, str, str, Path], name: str
+) -> None:
+    store, ws, truth, pred, root = registered
+    run = create_retrieval_run(store, ws, _request(truth, pred))
+    stray = root / "workspaces" / ws / "runs" / name
+    stray.write_bytes(b"desktop metadata")
+    assert store.list_run_snapshots(ws) == [run]
+    assert stray.read_bytes() == b"desktop metadata"
+
+
+@pytest.mark.parametrize("name", ["notes.txt", ".hidden", ".DS_Store.json", "run-" + "0" * 32])
+def test_run_listing_still_rejects_unknown_files(
+    registered: tuple[WorkspaceStore, str, str, str, Path], name: str
+) -> None:
+    store, ws, truth, pred, root = registered
+    create_retrieval_run(store, ws, _request(truth, pred))
+    (root / "workspaces" / ws / "runs" / name).write_bytes(b"unexpected")
+    with pytest.raises(WorkspaceStorageError):
+        store.list_run_snapshots(ws)
+
+
+@pytest.mark.parametrize("kind", ["directory", "file symlink", "dangling symlink"])
+def test_run_listing_rejects_harmless_name_that_is_not_a_regular_file(
+    registered: tuple[WorkspaceStore, str, str, str, Path], tmp_path: Path, kind: str
+) -> None:
+    store, ws, truth, pred, root = registered
+    create_retrieval_run(store, ws, _request(truth, pred))
+    entry = root / "workspaces" / ws / "runs" / ".DS_Store"
+    if kind == "directory":
+        entry.mkdir()
+    else:
+        target = tmp_path / "target"
+        if kind == "file symlink":
+            target.write_bytes(b"outside")
+        try:
+            entry.symlink_to(target)
+        except OSError:
+            pytest.skip("symlink privileges unavailable on this machine")
+    with pytest.raises(WorkspaceStorageError):
+        store.list_run_snapshots(ws)
+
+
 def test_rerunning_same_config_creates_new_immutable_identity(
     registered: tuple[WorkspaceStore, str, str, str, Path],
 ) -> None:
