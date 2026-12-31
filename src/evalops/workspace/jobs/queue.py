@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import queue
 import threading
 from collections.abc import Callable
@@ -16,6 +17,14 @@ from evalops.workspace.jobs.models import (
 from evalops.workspace.storage import WorkspaceStore
 
 JobExecutor = Callable[[JobRecord, "SingleWorkerQueue"], None]
+
+_logger = logging.getLogger(__name__)
+_WORKER_ERROR = SafeJobError(code="WORKER_ERROR", message="job execution failed")
+
+
+def _log_failure(message: str, job_id: str, error: Exception) -> None:
+    """Log identity and class only: exception text can hold rows or private paths."""
+    _logger.error(message, job_id, type(error).__name__)
 
 
 class SingleWorkerQueue:
@@ -140,47 +149,65 @@ class SingleWorkerQueue:
         return self._store.get_job_record(workspace_id, job_id)
 
     def _worker_loop(self) -> None:
+        unsettled: list[tuple[str, str]] = []
         while True:
             item = self._pending.get()
             try:
+                # Storage may have recovered since these jobs failed to persist.
+                unsettled = [job for job in unsettled if self._try_fail(*job) is not None]
                 if item is None:
                     return
-                workspace_id, job_id = item
-                with self._lock:
-                    self._pending_ids.discard(item)
-                if self._stop_requested.is_set():
-                    continue  # Disk still says QUEUED; start() recovers it later.
-                current = self._store.get_job_record(workspace_id, job_id)
-                if current.state != JobState.QUEUED:
-                    continue  # Cancelled in memory queue or already terminal.
                 try:
-                    current = self._store.update_job_record(
-                        workspace_id,
-                        job_id,
-                        expected_revision=current.revision,
-                        next_state=JobState.VALIDATING,
-                    )
-                except InvalidJobTransitionError:
-                    continue  # A concurrent cancel/transition won the state race.
-                # A cancel may win immediately after QUEUED -> VALIDATING;
-                # skip executor work at this safe boundary.
-                latest = self._store.get_job_record(workspace_id, job_id)
-                if latest.cancel_requested:
-                    self._finish_uncompleted(workspace_id, job_id)
-                    continue
-                try:
-                    self._executor(latest, self)
-                except Exception:
-                    # Never persist exception text, private file paths or traceback.
-                    self._finish_uncompleted(
-                        workspace_id,
-                        job_id,
-                        error=SafeJobError(code="WORKER_ERROR", message="job execution failed"),
-                    )
-                else:
-                    self._finish_uncompleted(workspace_id, job_id)
+                    self._process(*item)
+                except Exception as error:
+                    # One job's storage fault must not end the only worker thread.
+                    unsaved = self._try_fail(*item)
+                    if unsaved is None:
+                        _log_failure("job %s failed in the worker: %s", item[1], error)
+                    else:
+                        unsettled.append(item)
+                        _log_failure("job %s failed and could not be saved: %s", item[1], unsaved)
             finally:
                 self._pending.task_done()
+
+    def _process(self, workspace_id: str, job_id: str) -> None:
+        with self._lock:
+            self._pending_ids.discard((workspace_id, job_id))
+        if self._stop_requested.is_set():
+            return  # Disk still says QUEUED; start() recovers it later.
+        current = self._store.get_job_record(workspace_id, job_id)
+        if current.state != JobState.QUEUED:
+            return  # Cancelled in memory queue or already terminal.
+        try:
+            current = self._store.update_job_record(
+                workspace_id,
+                job_id,
+                expected_revision=current.revision,
+                next_state=JobState.VALIDATING,
+            )
+        except InvalidJobTransitionError:
+            return  # A concurrent cancel/transition won the state race.
+        # A cancel may win immediately after QUEUED -> VALIDATING;
+        # skip executor work at this safe boundary.
+        latest = self._store.get_job_record(workspace_id, job_id)
+        if latest.cancel_requested:
+            self._finish_uncompleted(workspace_id, job_id)
+            return
+        try:
+            self._executor(latest, self)
+        except Exception:
+            # Never persist exception text, private file paths or traceback.
+            self._finish_uncompleted(workspace_id, job_id, error=_WORKER_ERROR)
+        else:
+            self._finish_uncompleted(workspace_id, job_id)
+
+    def _try_fail(self, workspace_id: str, job_id: str) -> Exception | None:
+        """Settle a job after a worker fault; return the error if it cannot be saved."""
+        try:
+            self._finish_uncompleted(workspace_id, job_id, error=_WORKER_ERROR)
+        except Exception as error:
+            return error
+        return None
 
     def _finish_uncompleted(
         self, workspace_id: str, job_id: str, *, error: SafeJobError | None = None
