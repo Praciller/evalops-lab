@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import threading
 import time
 from pathlib import Path
@@ -510,3 +511,136 @@ def test_stop_waits_for_running_job_and_preserves_pending_for_recovery(
         assert wait_for_state(store, ws, later.job_id, JobState.COMPLETE)
     finally:
         restarted.stop()
+
+
+SECRET = "SECRET-row C:/private/local/path"
+
+
+def fail_job_updates(
+    monkeypatch: pytest.MonkeyPatch,
+    store: WorkspaceStore,
+    job_id: str,
+    states: list[JobState],
+) -> None:
+    """Fail one persisted transition per listed state, as a full or locked disk would."""
+    original = store.update_job_record
+
+    def update(workspace_id: str, target_id: str, **kwargs: object) -> JobRecord:
+        if target_id == job_id and states and kwargs.get("next_state") == states[0]:
+            states.pop(0)
+            raise OSError(SECRET)
+        return original(workspace_id, target_id, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(store, "update_job_record", update)
+
+
+def test_worker_survives_unreadable_job_record(
+    job_store: tuple[WorkspaceStore, str, str, Path],
+) -> None:
+    store, ws, run_id, root = job_store
+    entered, release = threading.Event(), threading.Event()
+
+    def executor(job: JobRecord, worker: SingleWorkerQueue) -> None:
+        entered.set()
+        assert release.wait(5)
+        complete(job, worker)
+
+    worker = SingleWorkerQueue(store, executor)
+    worker.start()
+    blocker, broken, healthy = [JobRecord.queued(ws, run_id) for _ in range(3)]
+    try:
+        worker.enqueue(blocker)
+        assert entered.wait(5)
+        worker.enqueue(broken)
+        path = root / "workspaces" / ws / "jobs" / broken.job_id / "job.json"
+        path.write_text("{", encoding="utf-8")
+        worker.enqueue(healthy)
+        release.set()
+        assert wait_for_state(store, ws, healthy.job_id, JobState.COMPLETE)
+        assert path.read_text(encoding="utf-8") == "{"
+    finally:
+        release.set()
+        worker.stop()
+
+
+def test_worker_survives_failed_claim_and_fails_the_job(
+    job_store: tuple[WorkspaceStore, str, str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store, ws, run_id, _ = job_store
+    broken, healthy = JobRecord.queued(ws, run_id), JobRecord.queued(ws, run_id)
+    fail_job_updates(monkeypatch, store, broken.job_id, [JobState.VALIDATING])
+    worker = SingleWorkerQueue(store, complete)
+    worker.start()
+    try:
+        worker.enqueue(broken)
+        worker.enqueue(healthy)
+        assert wait_for_state(store, ws, healthy.job_id, JobState.COMPLETE)
+        failed = store.get_job_record(ws, broken.job_id)
+        assert failed.state == JobState.FAILED
+        assert failed.safe_error == SafeJobError(
+            code="WORKER_ERROR", message="job execution failed"
+        )
+    finally:
+        worker.stop()
+
+
+def test_worker_survives_failed_finalization_and_settles_job_later(
+    job_store: tuple[WorkspaceStore, str, str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    store, ws, run_id, _ = job_store
+    broken, healthy = JobRecord.queued(ws, run_id), JobRecord.queued(ws, run_id)
+    # Both the finalization and the worker's immediate second attempt fail.
+    fail_job_updates(monkeypatch, store, broken.job_id, [JobState.FAILED, JobState.FAILED])
+
+    def executor(job: JobRecord, worker: SingleWorkerQueue) -> None:
+        if job.job_id == broken.job_id:
+            raise RuntimeError(SECRET)
+        complete(job, worker)
+
+    worker = SingleWorkerQueue(store, executor)
+    worker.start()
+    try:
+        with caplog.at_level(logging.DEBUG):
+            worker.enqueue(broken)
+            worker.enqueue(healthy)
+            assert wait_for_state(store, ws, healthy.job_id, JobState.COMPLETE)
+        assert store.get_job_record(ws, broken.job_id).state == JobState.FAILED
+        # The disk state could not be written, so the log has to show the problem.
+        assert any(
+            broken.job_id in line and "OSError" in line and "could not be saved" in line
+            for line in caplog.messages
+        )
+        assert "SECRET" not in caplog.text and "private/local" not in caplog.text
+    finally:
+        worker.stop()
+
+
+def test_failed_job_logs_only_job_id_and_exception_class(
+    job_store: tuple[WorkspaceStore, str, str, Path],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    store, ws, run_id, _ = job_store
+
+    def failing_executor(job: JobRecord, _: SingleWorkerQueue) -> None:
+        try:
+            raise KeyError(SECRET)
+        except KeyError as cause:
+            raise RuntimeError(SECRET) from cause
+
+    worker = SingleWorkerQueue(store, failing_executor)
+    job = JobRecord.queued(ws, run_id)
+    with caplog.at_level(logging.DEBUG):
+        worker.start()
+        try:
+            worker.enqueue(job)
+            wait_for_state(store, ws, job.job_id, JobState.FAILED)
+        finally:
+            worker.stop()
+    assert caplog.messages == [f"job {job.job_id} failed during execution: RuntimeError"]
+    assert caplog.records[0].levelno == logging.ERROR
+    # No traceback either: it would print the exception text and local paths.
+    assert caplog.records[0].exc_info is None
+    assert "SECRET" not in caplog.text and "private/local" not in caplog.text

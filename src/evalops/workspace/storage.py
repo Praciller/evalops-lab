@@ -84,6 +84,8 @@ _INPUT_ID_RE = re.compile(r"^input-[0-9a-f]{32}$")
 _RUN_ID_RE = re.compile(r"^run-[0-9a-f]{32}$")
 _JOB_ID_RE = re.compile(r"^job-[0-9a-f]{32}$")
 _COMPARISON_ID_RE = re.compile(r"^comparison-[0-9a-f]{32}$")
+# Metadata that Finder and Windows Explorer drop into folders a user opens.
+_DESKTOP_METADATA_FILES = frozenset({".DS_Store", "Thumbs.db", "desktop.ini"})
 
 if TYPE_CHECKING:
     from evalops.models.runs import EvaluationResult
@@ -445,7 +447,11 @@ class WorkspaceStore:
             raise WorkspaceStorageError("workspace runs directory is invalid")
         snapshots = []
         for item in sorted(runs_root.iterdir()):
-            if item.is_symlink() or not item.is_dir():
+            if item.is_symlink():
+                raise WorkspaceStorageError("unexpected run storage entry")
+            if item.name in _DESKTOP_METADATA_FILES and item.is_file():
+                continue
+            if not item.is_dir():
                 raise WorkspaceStorageError("unexpected run storage entry")
             snapshots.append(self.get_run_snapshot(workspace_id, item.name))
         return sorted(snapshots, key=lambda run: (run.created_at, run.run_id))
