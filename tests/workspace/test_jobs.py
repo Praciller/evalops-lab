@@ -644,3 +644,44 @@ def test_failed_job_logs_only_job_id_and_exception_class(
     # No traceback either: it would print the exception text and local paths.
     assert caplog.records[0].exc_info is None
     assert "SECRET" not in caplog.text and "private/local" not in caplog.text
+
+
+@pytest.mark.parametrize("name", [".DS_Store", "Thumbs.db", "desktop.ini"])
+def test_worker_starts_and_lists_jobs_despite_desktop_metadata_files(
+    job_store: tuple[WorkspaceStore, str, str, Path], name: str
+) -> None:
+    store, ws, run_id, root = job_store
+    job = JobRecord.queued(ws, run_id)
+    store.save_job_record(job)
+    stray = root / "workspaces" / ws / "jobs" / name
+    stray.write_bytes(b"desktop metadata")
+    assert store.list_job_records(ws) == [job]
+    worker = SingleWorkerQueue(store, complete)
+    worker.start()
+    try:
+        assert wait_for_state(store, ws, job.job_id, JobState.COMPLETE)
+    finally:
+        worker.stop()
+    assert stray.read_bytes() == b"desktop metadata"
+
+
+@pytest.mark.parametrize("kind", ["unknown file", "directory", "symlink"])
+def test_job_listing_still_rejects_suspicious_entries(
+    job_store: tuple[WorkspaceStore, str, str, Path], tmp_path: Path, kind: str
+) -> None:
+    store, ws, run_id, root = job_store
+    store.save_job_record(JobRecord.queued(ws, run_id))
+    jobs = root / "workspaces" / ws / "jobs"
+    if kind == "unknown file":
+        (jobs / "notes.txt").write_bytes(b"unexpected")
+    elif kind == "directory":
+        (jobs / ".DS_Store").mkdir()
+    else:
+        target = tmp_path / "target"
+        target.write_bytes(b"outside")
+        try:
+            (jobs / ".DS_Store").symlink_to(target)
+        except OSError:
+            pytest.skip("symlink privileges unavailable on this machine")
+    with pytest.raises(WorkspaceStorageError):
+        store.list_job_records(ws)

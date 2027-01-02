@@ -301,3 +301,42 @@ def test_failure_sidecar_write_error_rolls_back_partial_comparison(
         service.create_comparison(ws, candidate, mode=ComparisonMode.CANONICAL)
     assert store.list_comparison_records(ws) == []
     assert not list((root / "workspaces" / ws).rglob("comparison-*/result.json"))
+
+
+@pytest.mark.parametrize("name", [".DS_Store", "Thumbs.db", "desktop.ini"])
+def test_comparison_listing_skips_known_desktop_metadata_files(
+    prepared: tuple[WorkspaceStore, str, RetrievalRunService, ComparisonService, Path], name: str
+) -> None:
+    store, ws, runner, service, root = prepared
+    baseline = _run(store, ws, runner, predictions=GOOD)
+    candidate = _run(store, ws, runner, predictions=BAD)
+    service.set_baseline(ws, baseline)
+    record = service.create_comparison(ws, candidate, mode=ComparisonMode.CANONICAL)
+    stray = root / "workspaces" / ws / "comparisons" / name
+    stray.write_bytes(b"desktop metadata")
+    assert store.list_comparison_records(ws) == [record]
+    assert stray.read_bytes() == b"desktop metadata"
+
+
+@pytest.mark.parametrize("kind", ["unknown file", "directory", "symlink"])
+def test_comparison_listing_still_rejects_suspicious_entries(
+    prepared: tuple[WorkspaceStore, str, RetrievalRunService, ComparisonService, Path],
+    tmp_path: Path,
+    kind: str,
+) -> None:
+    store, ws, _, _, root = prepared
+    comparisons = root / "workspaces" / ws / "comparisons"
+    comparisons.mkdir(exist_ok=True)
+    if kind == "unknown file":
+        (comparisons / "notes.txt").write_bytes(b"unexpected")
+    elif kind == "directory":
+        (comparisons / ".DS_Store").mkdir()
+    else:
+        target = tmp_path / "target"
+        target.write_bytes(b"outside")
+        try:
+            (comparisons / ".DS_Store").symlink_to(target)
+        except OSError:
+            pytest.skip("symlink privileges unavailable on this machine")
+    with pytest.raises(WorkspaceStorageError):
+        store.list_comparison_records(ws)

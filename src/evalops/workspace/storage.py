@@ -92,6 +92,12 @@ if TYPE_CHECKING:
     from evalops.workspace.application.runs import RunProvenance, RunSnapshot
 
 
+def _is_desktop_metadata(path: Path) -> bool:
+    """Match only regular files; a symlink or directory using the name stays suspicious."""
+
+    return path.name in _DESKTOP_METADATA_FILES and not path.is_symlink() and path.is_file()
+
+
 def _replace_with_windows_retry(source: Path, destination: Path) -> None:
     """Retry brief Windows file-sharing locks, preserving atomic replace semantics."""
 
@@ -447,11 +453,9 @@ class WorkspaceStore:
             raise WorkspaceStorageError("workspace runs directory is invalid")
         snapshots = []
         for item in sorted(runs_root.iterdir()):
-            if item.is_symlink():
-                raise WorkspaceStorageError("unexpected run storage entry")
-            if item.name in _DESKTOP_METADATA_FILES and item.is_file():
+            if _is_desktop_metadata(item):
                 continue
-            if not item.is_dir():
+            if item.is_symlink() or not item.is_dir():
                 raise WorkspaceStorageError("unexpected run storage entry")
             snapshots.append(self.get_run_snapshot(workspace_id, item.name))
         return sorted(snapshots, key=lambda run: (run.created_at, run.run_id))
@@ -775,6 +779,8 @@ class WorkspaceStore:
             raise WorkspaceStorageError("comparison directory is invalid")
         records = []
         for item in sorted(directory.iterdir()):
+            if _is_desktop_metadata(item):
+                continue
             if item.is_symlink() or not item.is_dir():
                 raise WorkspaceStorageError("unexpected comparison storage entry")
             records.append(self.get_comparison_record(workspace_id, item.name))
@@ -836,6 +842,8 @@ class WorkspaceStore:
             raise WorkspaceStorageError("job storage is invalid")
         records = []
         for path in sorted(directory.iterdir()):
+            if _is_desktop_metadata(path):
+                continue
             if not path.is_dir() or path.is_symlink():
                 raise WorkspaceStorageError("unexpected job storage entry")
             records.append(self.get_job_record(workspace_id, path.name))
